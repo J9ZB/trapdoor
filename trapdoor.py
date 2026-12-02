@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
-# trapdoor.py
+# trapdoor - small multi service honeypot
+# fake ssh/telnet/ftp/http/mysql listeners that log whatever connects to them
+# nothing real runs behind them, input only gets logged
 #
-# opens a bunch of fake doors on ur box (ssh, telnet, ftp, http, mysql)
-# and just... watches who walks in. nothing behind the doors is real lol.
-# every knock, every password they try, every sketchy url, all logged.
+# usage:
+#   python3 trapdoor.py           start listening
+#   python3 trapdoor.py --stats   summary of the log
 #
-# no deps. pure stdlib. python 3.9+
-#
-#   python3 trapdoor.py                 -> start the traps, live feed in terminal
-#   python3 trapdoor.py --stats         -> hall of shame from the log
-#
-# run it on a box u own. dont be weird.
+# stdlib only, python 3.9+
 
 import argparse
 import asyncio
@@ -22,11 +19,11 @@ from collections import Counter
 from datetime import datetime, timezone
 
 LOG_FILE = "trapdoor.jsonl"
-READ_LIMIT = 2048      # nobody gets to send me a novel
-IDLE_TIMEOUT = 20      # u got 20s per step then ur out
-MAX_CONNS = 200        # chill
+READ_LIMIT = 2048      # max bytes read per line
+IDLE_TIMEOUT = 20      # seconds before we drop an idle client
+MAX_CONNS = 200
 
-# colors bc a honeypot without red text is just a log file
+# terminal colors
 R, G, Y, B, M, C, DIM, RST = (
     "\033[91m", "\033[92m", "\033[93m", "\033[94m", "\033[95m", "\033[96m", "\033[2m", "\033[0m")
 
@@ -37,18 +34,18 @@ BANNER = rf"""{R}
      ██║   ██╔══██╗██╔══██║██╔═══╝ ██║  ██║██║   ██║██║   ██║██╔══██╗
      ██║   ██║  ██║██║  ██║██║     ██████╔╝╚██████╔╝╚██████╔╝██║  ██║
      ╚═╝   ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝     ╚═════╝  ╚═════╝  ╚═════╝ ╚═╝  ╚═╝{RST}
-  {DIM}doors are open. come on in.{RST}
+  {DIM}listening{RST}
 """
 
 # ---------------------------------------------------------------------------
-# sniffing out what kinda visitor this is
+# tagging
 # ---------------------------------------------------------------------------
 
-# tools that announce themselves. appreciate the honesty ngl
+# user agents of common scanners / scripts
 SCANNER_UA = re.compile(r"nmap|masscan|zgrab|nikto|sqlmap|gobuster|dirbuster|ffuf|wpscan|"
                         r"nuclei|hydra|curl|wget|python-requests|go-http-client|censys|shodan", re.I)
 
-# stuff ppl go looking for on a web server they dont own
+# common things bots look for on web servers
 SKETCHY_PATHS = {
     "ENV_HUNTER": re.compile(r"\.env|\.git/|config\.php|wp-config|\.aws|id_rsa", re.I),
     "WP_ENJOYER": re.compile(r"wp-login|wp-admin|xmlrpc\.php", re.I),
@@ -59,13 +56,13 @@ SKETCHY_PATHS = {
     "RCE_ATTEMPT": re.compile(r";\s*(wget|curl|bash|sh)\b|\$\(|`|/bin/sh|cmd\.exe", re.I),
 }
 
-# the default creds every bot on earth tries first
+# default creds that show up in basically every brute force wordlist
 LAZY_CREDS = {"root", "admin", "administrator", "user", "test", "guest", "oracle", "pi",
               "ubuntu", "support", "123456", "password", "12345678", "admin123", "toor", "1234"}
 
 
 def tag_http(path, ua):
-    decoded = unquote_plus(path)  # %27 tricks dont work on me
+    decoded = unquote_plus(path)  # check the decoded version too
     tags = [name for name, rx in SKETCHY_PATHS.items() if rx.search(path) or rx.search(decoded)]
     if ua and SCANNER_UA.search(ua):
         tags.append("SCANNER")
@@ -82,7 +79,7 @@ def tag_login(user, pw):
 
 
 # ---------------------------------------------------------------------------
-# logging + the live feed
+# logging
 # ---------------------------------------------------------------------------
 
 def now():
@@ -90,7 +87,7 @@ def now():
 
 
 def clean(s, n=120):
-    # strip control chars so nobody can mess w my terminal thru the logs
+    # remove control chars so escape sequences in input cant mess up the terminal
     return re.sub(r"[\x00-\x1f\x7f]", ".", s)[:n]
 
 
@@ -109,7 +106,7 @@ def record(event):
 
 
 # ---------------------------------------------------------------------------
-# the fake doors
+# fake services
 # ---------------------------------------------------------------------------
 
 async def readline(reader):
@@ -118,16 +115,16 @@ async def readline(reader):
 
 
 async def fake_ssh(reader, writer, ip):
-    # real ssh banner, zero real ssh behind it. we just grab their client version
+    # send an openssh banner and log the client version string, no actual ssh
     writer.write(b"SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.6\r\n")
     await writer.drain()
     client = await readline(reader)
     tags = ["SCANNER"] if re.search(r"nmap|libssh|go|paramiko|zgrab", client, re.I) else []
-    record({"ip": ip, "service": "ssh", "detail": f"client says: {client or '(nothing, shy)'}", "tags": tags})
+    record({"ip": ip, "service": "ssh", "detail": f"client: {client or '(none)'}", "tags": tags})
 
 
 async def fake_login(reader, writer, ip, service, banner, user_prompt, pass_prompt, fail_msg):
-    # telnet + ftp style. they get 3 tries, every try gets logged, all of them fail. obviously
+    # shared by telnet and ftp. 3 attempts, all logged, all rejected
     writer.write(banner)
     await writer.drain()
     for _ in range(3):
@@ -135,7 +132,7 @@ async def fake_login(reader, writer, ip, service, banner, user_prompt, pass_prom
         await writer.drain()
         user = await readline(reader)
         if not user and reader.at_eof():
-            return  # they left. cowards
+            return  # client disconnected
         if service == "ftp":
             user = re.sub(r"^USER\s+", "", user, flags=re.I)
         writer.write(pass_prompt)
@@ -145,7 +142,7 @@ async def fake_login(reader, writer, ip, service, banner, user_prompt, pass_prom
             pw = re.sub(r"^PASS\s+", "", pw, flags=re.I)
         record({"ip": ip, "service": service, "detail": f"tried {user!r} / {pw!r}",
                 "user": user, "password": pw, "tags": tag_login(user, pw)})
-        await asyncio.sleep(1.5)  # make em wait a lil. bots hate this one trick
+        await asyncio.sleep(1.5)  # slow down brute forcing a bit
         writer.write(fail_msg)
         await writer.drain()
 
@@ -167,7 +164,7 @@ LOGIN_PAGE = b"""<!doctype html><html><head><title>Admin Login</title></head>
 <form method="POST" action="/login" style="background:#1b1b1b;padding:2rem;border-radius:8px">
 <h3>Admin Panel</h3><input name="user" placeholder="username"><br><br>
 <input name="pass" type="password" placeholder="password"><br><br><button>Sign in</button>
-</form><!-- if ur reading this, hi. ur ip is already in the log :) --></body></html>"""
+</form><!-- hi :) --></body></html>"""
 
 
 async def fake_http(reader, writer, ip):
@@ -207,7 +204,7 @@ async def fake_http(reader, writer, ip):
                 event["tags"].append("DEFAULT_CREDS")
     record(event)
 
-    # everyone gets the login page. no matter what they asked for. its the only page lol
+    # same login page for every path
     writer.write(b"HTTP/1.1 200 OK\r\nServer: Apache/2.4.52 (Ubuntu)\r\n"
                  b"Content-Type: text/html\r\nConnection: close\r\n"
                  b"Content-Length: " + str(len(LOGIN_PAGE)).encode() + b"\r\n\r\n" + LOGIN_PAGE)
@@ -215,7 +212,7 @@ async def fake_http(reader, writer, ip):
 
 
 async def fake_mysql(reader, writer, ip):
-    # just the greeting packet so scanners go "oh mysql 8 nice" and log the attempt
+    # send a mysql 8 greeting packet so it fingerprints as mysql, then log the login
     greeting = b"\x0a8.0.36-0ubuntu0.22.04.1\x00" + b"\x01\x00\x00\x00" + b"abcdefgh\x00" + b"\xff\xf7"
     writer.write(len(greeting).to_bytes(3, "little") + b"\x00" + greeting)
     await writer.drain()
@@ -223,7 +220,7 @@ async def fake_mysql(reader, writer, ip):
         data = await asyncio.wait_for(reader.read(READ_LIMIT), IDLE_TIMEOUT)
     except asyncio.TimeoutError:
         data = b""
-    # username sits after a 36 byte header in the handshake response
+    # username starts at byte 36 of the handshake response
     user = data[36:].split(b"\x00")[0].decode("utf-8", "replace") if len(data) > 36 else ""
     record({"ip": ip, "service": "mysql", "detail": f"login as {user!r}" if user else "knocked, left",
             "user": user, "tags": ["BRUTE_FORCE"] if user else []})
@@ -248,8 +245,8 @@ def door(service):
         try:
             await handler(reader, writer, ip)
         except (asyncio.TimeoutError, ConnectionError, asyncio.IncompleteReadError):
-            pass  # they ghosted. rude but ok
-        except Exception as e:  # never let one weird client kill the whole trap
+            pass
+        except Exception as e:  # one bad client shouldnt take the whole thing down
             record({"ip": ip, "service": service, "detail": f"handler oops: {type(e).__name__}", "tags": []})
         finally:
             active -= 1
@@ -267,22 +264,22 @@ async def run(ports, host):
             servers.append(await asyncio.start_server(door(service), host, port))
             print(f"  {G}[open]{RST} {service:<6} -> {host}:{port}", flush=True)
         except OSError as e:
-            print(f"  {R}[nah]{RST}  {service:<6} -> port {port} ({e.strerror})")
+            print(f"  {R}[fail]{RST} {service:<6} -> port {port} ({e.strerror})")
     if not servers:
-        sys.exit("no doors opened. check ur ports")
-    print(f"\n  {DIM}logging to {LOG_FILE}. ctrl+c to close up shop{RST}\n")
+        sys.exit("couldnt bind any ports")
+    print(f"\n  {DIM}logging to {LOG_FILE}, ctrl+c to stop{RST}\n")
     await asyncio.gather(*(s.serve_forever() for s in servers))
 
 
 # ---------------------------------------------------------------------------
-# hall of shame
+# stats
 # ---------------------------------------------------------------------------
 
 def stats():
     try:
         events = [json.loads(l) for l in open(LOG_FILE, encoding="utf-8") if l.strip()]
     except FileNotFoundError:
-        sys.exit("no log yet. go open the doors first")
+        sys.exit(f"no log file found ({LOG_FILE})")
 
     def top(counter, title, n=10):
         print(f"\n{Y}{title}{RST}")
@@ -290,25 +287,25 @@ def stats():
             print(f"  {count:>5}  {clean(str(item), 70)}")
 
     print(BANNER)
-    print(f"  {len(events)} events from {len({e['ip'] for e in events})} unique visitors")
-    top(Counter(e["ip"] for e in events), "most persistent visitors")
-    top(Counter(e["service"] for e in events), "favourite doors")
-    top(Counter(t for e in events for t in e.get("tags", [])), "what they were up to")
-    top(Counter(e["password"] for e in events if e.get("password")), "passwords they actually tried")
+    print(f"  {len(events)} events, {len({e['ip'] for e in events})} unique ips")
+    top(Counter(e["ip"] for e in events), "top ips")
+    top(Counter(e["service"] for e in events), "by service")
+    top(Counter(t for e in events for t in e.get("tags", [])), "tags")
+    top(Counter(e["password"] for e in events if e.get("password")), "passwords")
     top(Counter(e["user"] for e in events if e.get("user")), "usernames")
-    top(Counter(e["path"] for e in events if e.get("path")), "paths they went looking for")
+    top(Counter(e["path"] for e in events if e.get("path")), "http paths")
     print()
 
 
 def main():
     global LOG_FILE
-    ap = argparse.ArgumentParser(description="trapdoor - fake doors, real logs")
-    ap.add_argument("--host", default="0.0.0.0", help="where to listen (default: everywhere)")
-    ap.add_argument("--only", nargs="+", choices=SERVICES, help="only open some doors")
+    ap = argparse.ArgumentParser(description="trapdoor - small multi service honeypot")
+    ap.add_argument("--host", default="0.0.0.0", help="bind address (default 0.0.0.0)")
+    ap.add_argument("--only", nargs="+", choices=SERVICES, help="only run these services")
     for s, p in DEFAULT_PORTS.items():
         ap.add_argument(f"--{s}-port", type=int, default=p)
     ap.add_argument("--log", default=LOG_FILE)
-    ap.add_argument("--stats", action="store_true", help="show the hall of shame and dip")
+    ap.add_argument("--stats", action="store_true", help="print a summary of the log and exit")
     args = ap.parse_args()
 
     LOG_FILE = args.log
@@ -321,7 +318,7 @@ def main():
     try:
         asyncio.run(run(ports, args.host))
     except KeyboardInterrupt:
-        print(f"\n  {DIM}doors closed. run --stats to see who showed up{RST}")
+        print(f"\n  {DIM}stopped{RST}")
 
 
 if __name__ == "__main__":
